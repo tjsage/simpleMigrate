@@ -7,27 +7,29 @@ import (
 	"log"
 	"path/filepath"
 	"regexp"
-	"strings"
-	"time"
-
-	_ "github.com/go-sql-driver/mysql"
 )
 
 var (
 	db                 *sql.DB
+	currentDriver      Driver
 	nonEmptyQueryRegex = regexp.MustCompile(`\w+`)
-	dbNameRegex        = regexp.MustCompile(`.+\/(.+)\?.+`)
 )
 
-// Migrate runs the migrations in scriptDire
-func Migrate(dsn string, scriptsDirectory string) error {
-	// Make sure we support multiStatements
-	if !strings.Contains(dsn, "multiStatements=true") {
-		return fmt.Errorf("you must include multiStatements=true in your dsn")
+// Migrate runs the migrations in scriptsDirectory using the specified driver type
+func Migrate(driverType string, dsn string, scriptsDirectory string) error {
+	var err error
+
+	currentDriver, err = GetDriver(driverType)
+	if err != nil {
+		return err
 	}
 
-	var err error
-	db, err = sql.Open("mysql", dsn)
+	err = currentDriver.ValidateDSN(dsn)
+	if err != nil {
+		return err
+	}
+
+	db, err = currentDriver.Open(dsn)
 	if err != nil {
 		return err
 	}
@@ -36,9 +38,14 @@ func Migrate(dsn string, scriptsDirectory string) error {
 	err = db.Ping()
 	if err != nil {
 		// Database might not exist. Try creating it.
-		err = createDatabase(dsn)
+		err = currentDriver.CreateDatabase(dsn)
 		if err != nil {
 			return fmt.Errorf("unable to ping database: %s", err.Error())
+		}
+		// Reconnect after creating database
+		db, err = currentDriver.Open(dsn)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -65,39 +72,14 @@ func Migrate(dsn string, scriptsDirectory string) error {
 	return nil
 }
 
-func createDatabase(dsn string) error {
-	matches := dbNameRegex.FindStringSubmatch(dsn)
-	if len(matches) < 2 {
-		return fmt.Errorf("unable to find database name in migrations")
-	}
-
-	dbName := matches[1]
-	masterDsn := strings.Replace(dsn, dbName, "", -1)
-
-	masterDB, err := sql.Open("mysql", masterDsn)
-	if err != nil {
-		return err
-	}
-	defer masterDB.Close()
-
-	_, err = masterDB.Exec("CREATE DATABASE " + dbName)
-	if err != nil {
-		return fmt.Errorf("unable to run create database statement")
-	}
-
-	return nil
-}
-
 func createMigrationTableIfNotExists() error {
-	rows, err := db.Query("SHOW TABLES LIKE 'migrations'")
+	exists, err := currentDriver.TableExists(db, "migrations")
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
 
-	// Table doesn't exist
-	if !rows.Next() {
-		_, err := db.Exec(createMigrationTableSQL)
+	if !exists {
+		err = currentDriver.CreateMigrationsTable(db)
 		if err != nil {
 			return err
 		}
@@ -113,6 +95,7 @@ func getRanScripts() (scripts map[string]bool, err error) {
 	if err != nil {
 		return scripts, err
 	}
+	defer rows.Close()
 
 	for rows.Next() {
 		var scriptName string
@@ -156,18 +139,13 @@ func runNewMigrationScripts(ranScripts map[string]bool, directory string, files 
 			return err
 		}
 
-		err = recordScriptRun(script)
+		err = currentDriver.RecordMigration(db, script)
 		if err != nil {
 			return err
 		}
 	}
 
 	return nil
-}
-
-func recordScriptRun(file string) error {
-	_, err := db.Exec("INSERT INTO migrations (script, date_ran) VALUES (?, ?)", file, time.Now())
-	return err
 }
 
 func runScript(path string) error {
@@ -185,13 +163,6 @@ func runScript(path string) error {
 
 	return nil
 }
-
-var createMigrationTableSQL = `
-	CREATE TABLE migrations (
-		script VARCHAR(255) NOT NULL,
-		date_ran DATETIME NOT NULL
-	);
-`
 
 var getRanMigrationsSQL = `
 	SELECT
